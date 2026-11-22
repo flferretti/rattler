@@ -123,3 +123,8 @@ features = ["sparse", "gateway"]
 name = "gateway_load"
 harness = false
 required-features = ["gateway"]
+
+[[bench]]
+name = "sparse_index"
+harness = false
+required-features = ["sparse"]

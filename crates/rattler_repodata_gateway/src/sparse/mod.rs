@@ -1153,7 +1153,7 @@ impl<'de> TryFrom<&'de str> for PackageFilename<'de> {
         let package = s
             .rsplitn(3, '-')
             .nth(2)
-            .ok_or(PackageFilenameError::NotEnoughDashes(s.to_string()))?;
+            .ok_or_else(|| PackageFilenameError::NotEnoughDashes(s.to_string()))?;
         Ok(PackageFilename {
             package,
             filename: s,
@@ -1418,6 +1418,18 @@ mod test {
     #[case("clang-format-13-13.0.1-default_he082bbe_0.tar.bz2", "clang-format-13")]
     fn test_deserialize_package_name(#[case] filename: &str, #[case] result: &str) {
         assert_eq!(PackageFilename::try_from(filename).unwrap().package, result);
+    }
+
+    #[rstest]
+    #[case("invalid")]
+    #[case("invalid-1.0")]
+    fn test_deserialize_invalid_package_name(#[case] input: &str) {
+        let Err(super::PackageFilenameError::NotEnoughDashes(filename)) =
+            PackageFilename::try_from(input)
+        else {
+            panic!("expected an invalid package filename");
+        };
+        assert_eq!(filename, input);
     }
 
     #[test]
