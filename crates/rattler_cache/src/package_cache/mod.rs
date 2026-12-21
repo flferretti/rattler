@@ -723,6 +723,9 @@ impl PackageCache {
                         if entry.file_type()?.is_dir()
                             && let Some(name) = entry.file_name().to_str()
                         {
+                            if is_orphaned_temp_dir(name) {
+                                continue;
+                            }
                             if namespace == cache_key::CacheNamespace::Conda
                                 && cache_key::CacheNamespace::is_wheel_directory(name)
                             {
@@ -781,6 +784,49 @@ impl PackageCache {
             .layers
             .iter()
             .partition(|layer| layer.is_readonly())
+    }
+
+    /// Removes orphaned temporary extraction directories (`pkgs/.<pkg>*`) older
+    /// than `min_age` across all writable layers under [`CacheGlobalLock`].
+    pub async fn cleanup_orphaned_temp_dirs(
+        &self,
+        min_age: Duration,
+        dry_run: bool,
+    ) -> Result<TempDirCleanupReport, PackageCacheError> {
+        let writable_paths: Vec<PathBuf> = {
+            let (_, writable_layers) = self.split_layers();
+            if writable_layers.is_empty() {
+                return Ok(TempDirCleanupReport::default());
+            }
+            writable_layers
+                .into_iter()
+                .map(|layer| layer.path.clone())
+                .collect()
+        };
+
+        let _global_lock = self.acquire_global_lock().await?;
+        let now = SystemTime::now();
+
+        let report = tokio::task::spawn_blocking(move || {
+            let mut total = TempDirCleanupReport::default();
+            for layer_path in writable_paths {
+                let layer_report =
+                    cleanup_orphaned_temp_dirs_in_layer(&layer_path, now, min_age, dry_run)?;
+                total.removed_dirs += layer_report.removed_dirs;
+                total.bytes_freed = total.bytes_freed.saturating_add(layer_report.bytes_freed);
+            }
+            Ok::<_, std::io::Error>(total)
+        })
+        .await;
+
+        match report {
+            Ok(Ok(report)) => Ok(report),
+            Ok(Err(err)) => Err(PackageCacheLayerError::OtherError(Box::new(err)).into()),
+            Err(err) => match err.try_into_panic() {
+                Ok(panic) => std::panic::resume_unwind(panic),
+                Err(_) => Err(PackageCacheError::Cancelled),
+            },
+        }
     }
 
     /// Returns the directory that contains the specified package.
@@ -1498,6 +1544,111 @@ where
     } else {
         Err(PackageCacheLayerError::InvalidPackage)
     }
+}
+
+/// Summary returned by [`PackageCache::cleanup_orphaned_temp_dirs`].
+#[derive(Debug, Default, Clone, Eq, PartialEq)]
+pub struct TempDirCleanupReport {
+    pub removed_dirs: usize,
+    pub bytes_freed: u64,
+}
+
+pub(super) fn is_orphaned_temp_dir(name: &str) -> bool {
+    name.starts_with('.') && name != "." && name != ".."
+}
+
+pub(super) fn dir_size_bytes(path: &Path) -> u64 {
+    let Ok(meta) = fs_err::symlink_metadata(path) else {
+        return 0;
+    };
+    if meta.is_dir() && !meta.file_type().is_symlink() {
+        let Ok(entries) = fs_err::read_dir(path) else {
+            return 0;
+        };
+        entries
+            .flatten()
+            .map(|entry| dir_size_bytes(&entry.path()))
+            .fold(0u64, u64::saturating_add)
+    } else {
+        meta.len()
+    }
+}
+
+pub(super) fn cleanup_orphaned_temp_dirs_in_layer(
+    layer_path: &Path,
+    now: SystemTime,
+    min_age: Duration,
+    dry_run: bool,
+) -> std::io::Result<TempDirCleanupReport> {
+    let mut scan_dirs = vec![layer_path.to_path_buf()];
+
+    match fs_err::read_dir(layer_path) {
+        Ok(entries) => {
+            for entry in entries {
+                let entry = entry?;
+                if entry.file_type()?.is_dir()
+                    && let Some(name) = entry.file_name().to_str()
+                    && cache_key::CacheNamespace::is_wheel_directory(name)
+                {
+                    scan_dirs.push(entry.path());
+                }
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(TempDirCleanupReport::default());
+        }
+        Err(err) => return Err(err),
+    }
+
+    let mut report = TempDirCleanupReport::default();
+    for dir in scan_dirs {
+        let entries = match fs_err::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err),
+        };
+
+        for entry in entries {
+            let entry = entry?;
+            let file_type = entry.file_type()?;
+            if !file_type.is_dir() || file_type.is_symlink() {
+                continue;
+            }
+            let file_name = entry.file_name();
+            let Some(name) = file_name.to_str() else {
+                continue;
+            };
+            if !is_orphaned_temp_dir(name) {
+                continue;
+            }
+
+            let entry_path = entry.path();
+            if min_age > Duration::ZERO {
+                let age = entry_path
+                    .metadata()
+                    .ok()
+                    .and_then(|meta| meta.modified().ok())
+                    .and_then(|modified| now.duration_since(modified).ok())
+                    .unwrap_or(Duration::ZERO);
+                if age < min_age {
+                    continue;
+                }
+            }
+
+            let size = dir_size_bytes(&entry_path);
+            if !dry_run && let Err(err) = fs_err::remove_dir_all(&entry_path) {
+                tracing::warn!(
+                    "failed to remove orphaned temp extraction dir '{}': {err}",
+                    entry_path.display()
+                );
+                continue;
+            }
+            report.removed_dirs += 1;
+            report.bytes_freed = report.bytes_freed.saturating_add(size);
+        }
+    }
+
+    Ok(report)
 }
 
 struct PassthroughReporter {
@@ -3730,5 +3881,66 @@ mod test {
         assert!(result.is_ok(), "expected cache hit, got {result:?}");
         // The semaphore should still have 0 permits — nothing was acquired.
         assert_eq!(semaphore.available_permits(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_index_ignores_orphaned_temp_dirs() {
+        let packages_dir = tempdir().unwrap();
+        let cache = PackageCache::new(packages_dir.path());
+
+        let valid_pkg = packages_dir.path().join("foo-1.0.0-h123_0");
+        std::fs::create_dir_all(&valid_pkg).unwrap();
+        let orphaned_temp = packages_dir.path().join(".foo-1.0.0-h123_0AbCdEf");
+        std::fs::create_dir_all(&orphaned_temp).unwrap();
+
+        let index = cache.index().await.unwrap();
+        assert_eq!(index.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_cleanup_orphaned_temp_dirs_removes_stale_and_preserves_valid() {
+        let packages_dir = tempdir().unwrap();
+        let cache = PackageCache::new(packages_dir.path());
+
+        let valid_pkg = packages_dir.path().join("foo-1.0.0-h123_0");
+        std::fs::create_dir_all(&valid_pkg).unwrap();
+        std::fs::write(valid_pkg.join("file.txt"), b"valid").unwrap();
+
+        let stale_temp = packages_dir.path().join(".qt6-main-6.12.0-h5f6_3AOSB4U");
+        std::fs::create_dir_all(&stale_temp).unwrap();
+        std::fs::write(stale_temp.join("partial.bin"), vec![0u8; 1024]).unwrap();
+
+        let wheels_dir = packages_dir.path().join("wheels-v1");
+        let wheel_temp = wheels_dir.join(".demo-0.1.0-py_0XYZ123");
+        std::fs::create_dir_all(&wheel_temp).unwrap();
+        std::fs::write(wheel_temp.join("partial.whl"), vec![0u8; 512]).unwrap();
+
+        let dry = cache
+            .cleanup_orphaned_temp_dirs(std::time::Duration::ZERO, true)
+            .await
+            .unwrap();
+        assert_eq!(dry.removed_dirs, 2);
+        assert_eq!(dry.bytes_freed, 1536);
+        assert!(stale_temp.exists());
+        assert!(wheel_temp.exists());
+
+        let skipped = cache
+            .cleanup_orphaned_temp_dirs(std::time::Duration::from_secs(3600), false)
+            .await
+            .unwrap();
+        assert_eq!(skipped.removed_dirs, 0);
+        assert!(stale_temp.exists());
+        assert!(wheel_temp.exists());
+
+        let cleaned = cache
+            .cleanup_orphaned_temp_dirs(std::time::Duration::ZERO, false)
+            .await
+            .unwrap();
+        assert_eq!(cleaned.removed_dirs, 2);
+        assert_eq!(cleaned.bytes_freed, 1536);
+        assert!(!stale_temp.exists());
+        assert!(!wheel_temp.exists());
+        assert!(valid_pkg.exists());
+        assert!(valid_pkg.join("file.txt").exists());
     }
 }
