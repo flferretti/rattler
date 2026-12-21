@@ -93,4 +93,7 @@ pub use gateway::{
 #[cfg(feature = "indicatif")]
 pub use gateway::{IndicatifReporter, IndicatifReporterBuilder};
 #[cfg(all(not(target_arch = "wasm32"), feature = "gateway"))]
-pub use gateway::{RunExportExtractorError, RunExportsReporter};
+pub use gateway::{
+    RunExportExtractorError, RunExportsReporter, ShardPruneOptions, ShardPruneReport,
+    prune_unused_shards,
+};
