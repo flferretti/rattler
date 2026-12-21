@@ -31,10 +31,13 @@ cfg_if! {
         pub use wasm::ShardedSubdir;
     } else {
         mod tokio;
-        pub use tokio::{ShardCachePolicy, ShardedSubdir};
+        pub use tokio::{
+            ShardCachePolicy, ShardPruneOptions, ShardPruneReport, ShardedSubdir,
+            prune_unused_shards,
+        };
         // Re-exported for use in tests
         #[cfg(test)]
-        pub(crate) use tokio::{REPODATA_SHARDS_FILENAME, SHARDS_CACHE_SUFFIX};
+        pub(crate) use tokio::{REPODATA_SHARDS_FILENAME, SHARDS_CACHE_DIR, SHARDS_CACHE_SUFFIX};
     }
 }
 
@@ -343,7 +346,10 @@ mod tests {
     use tokio::sync::oneshot;
     use url::Url;
 
-    use super::{REPODATA_SHARDS_FILENAME, SHARDS_CACHE_SUFFIX, ShardCachePolicy, ShardedSubdir};
+    use super::{
+        REPODATA_SHARDS_FILENAME, SHARDS_CACHE_DIR, SHARDS_CACHE_SUFFIX, ShardCachePolicy,
+        ShardPruneOptions, ShardedSubdir, prune_unused_shards,
+    };
 
     /// A mock server that serves a sharded repodata index but returns
     /// configurable responses for shard requests. A revalidation of the index
@@ -1441,5 +1447,101 @@ mod tests {
 
         assert!(result.is_err(), "the index request fails");
         assert_eq!(tracker.unfinished(), Vec::<Url>::new());
+    }
+
+    #[tokio::test]
+    async fn prune_unused_shards_removes_unreferenced_and_keeps_referenced() {
+        let server = MockShardedServer::new(MockShardResponse::Empty).await;
+        let cache_dir = tempfile::tempdir().unwrap();
+
+        let _subdir = subdir_for(&server, cache_dir.path()).await;
+
+        let shards_dir = cache_dir.path().join(SHARDS_CACHE_DIR);
+        let referenced_hash = MockShardResponse::Empty.advertised_hash();
+        let referenced_file = shards_dir.join(format!("{}.msgpack", hex::encode(referenced_hash)));
+        std::fs::write(&referenced_file, vec![1u8; 256]).unwrap();
+
+        let orphan_hash = compute_bytes_digest::<Sha256>(b"obsolete-shard-payload");
+        let orphan_file = shards_dir.join(format!("{}.msgpack", hex::encode(orphan_hash)));
+        std::fs::write(&orphan_file, vec![2u8; 1024]).unwrap();
+
+        let dry = prune_unused_shards(
+            cache_dir.path(),
+            ShardPruneOptions::new()
+                .with_min_shard_age(Duration::ZERO)
+                .with_dry_run(true),
+        )
+        .await
+        .unwrap();
+        assert_eq!(dry.removed_shards, 1);
+        assert_eq!(dry.bytes_freed, 1024);
+        assert_eq!(dry.retained_shards, 1);
+        assert!(orphan_file.exists());
+
+        let graced = prune_unused_shards(
+            cache_dir.path(),
+            ShardPruneOptions::new().with_min_shard_age(Duration::from_secs(300)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(graced.removed_shards, 0);
+        assert_eq!(graced.retained_shards, 2);
+        assert!(orphan_file.exists());
+
+        let report = prune_unused_shards(
+            cache_dir.path(),
+            ShardPruneOptions::new().with_min_shard_age(Duration::ZERO),
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.removed_indexes, 0);
+        assert_eq!(report.removed_shards, 1);
+        assert_eq!(report.bytes_freed, 1024);
+        assert_eq!(report.retained_shards, 1);
+        assert_eq!(report.remaining_bytes, 256);
+        assert!(!orphan_file.exists());
+        assert!(referenced_file.exists());
+    }
+
+    #[tokio::test]
+    async fn prune_unused_shards_expires_old_indexes_and_cascades() {
+        let server = MockShardedServer::new(MockShardResponse::Empty).await;
+        let cache_dir = tempfile::tempdir().unwrap();
+        let _subdir = subdir_for(&server, cache_dir.path()).await;
+
+        let shards_dir = cache_dir.path().join(SHARDS_CACHE_DIR);
+        let referenced_hash = MockShardResponse::Empty.advertised_hash();
+        let shard_file = shards_dir.join(format!("{}.msgpack", hex::encode(referenced_hash)));
+        std::fs::write(&shard_file, vec![3u8; 512]).unwrap();
+
+        let index_path = std::fs::read_dir(cache_dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .find(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.ends_with(SHARDS_CACHE_SUFFIX))
+            })
+            .expect("shard index cache file must exist");
+        super::tokio::set_cached_index_modified(
+            &index_path,
+            SystemTime::now() - Duration::from_secs(7200),
+        );
+
+        let report = prune_unused_shards(
+            cache_dir.path(),
+            ShardPruneOptions::new()
+                .with_index_older_than(Duration::from_secs(3600))
+                .with_min_shard_age(Duration::ZERO),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(report.removed_indexes, 1);
+        assert_eq!(report.removed_shards, 1);
+        assert_eq!(report.retained_shards, 0);
+        assert!(!index_path.exists());
+        assert!(!shard_file.exists());
     }
 }

@@ -11,7 +11,7 @@ use crate::{
     reporter::{DownloadProgressGuard, ResponseReporterExt},
     utils::url_to_cache_filename,
 };
-use async_fd_lock::{LockWrite, RwLockWriteGuard};
+use async_fd_lock::{LockRead, LockWrite, RwLockWriteGuard};
 use bytes::Bytes;
 use fs_err::tokio as tokio_fs;
 use futures::{TryFutureExt, future::OptionFuture};
@@ -595,6 +595,32 @@ async fn read_cached_index<R: AsyncRead + Unpin>(
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
 
     Ok(cache_header)
+}
+
+pub(super) async fn read_cached_shard_hashes(
+    cache_path: &Path,
+) -> std::io::Result<Vec<rattler_digest::Sha256Hash>> {
+    let file = File::open(cache_path).await?;
+    let lock = file.lock_read().await.map_err(|err| err.error)?;
+    let mut reader = BufReader::new(lock);
+
+    let header = read_cached_index(&mut reader).await?;
+    if header.not_found {
+        return Ok(Vec::new());
+    }
+
+    let mut bytes = Vec::new();
+    reader.read_to_end(&mut bytes).await?;
+    let bytes = Bytes::from(bytes);
+
+    let index = tokio::task::spawn_blocking(move || {
+        rmp_serde::from_slice::<ShardedRepodata>(&bytes)
+            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err.to_string()))
+    })
+    .await
+    .map_err(|err| std::io::Error::other(err.to_string()))??;
+
+    Ok(index.shards.into_values().collect())
 }
 
 /// Sets the modification time of a cached shard index, which is when an

@@ -4,9 +4,11 @@ mod index;
 pub(crate) use index::set_cached_index_modified;
 
 use std::{
+    collections::HashSet,
     io::Write,
     path::{Path, PathBuf},
     sync::Arc,
+    time::{Duration, SystemTime},
 };
 
 use rattler_conda_types::Subdir;
@@ -44,7 +46,206 @@ pub(crate) const SHARDS_CACHE_SUFFIX: &str = ".shards-cache-v1";
 /// shared by all channels, so a shard is only written after its compressed
 /// bytes were verified against that hash; files in it are trusted without
 /// verifying them again.
-const SHARDS_CACHE_DIR: &str = "shards-v1";
+pub(crate) const SHARDS_CACHE_DIR: &str = "shards-v1";
+
+const DEFAULT_MIN_SHARD_AGE: Duration = Duration::from_secs(300);
+
+/// Options for [`prune_unused_shards`].
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct ShardPruneOptions {
+    /// Expire cached `*.shards-cache-v1` indexes at least this old before GC.
+    pub index_older_than: Option<Duration>,
+
+    /// Minimum age before an unreferenced shard in `shards-v1/` may be deleted.
+    pub min_shard_age: Duration,
+
+    /// Compute the report without deleting files.
+    pub dry_run: bool,
+}
+
+impl Default for ShardPruneOptions {
+    fn default() -> Self {
+        Self {
+            index_older_than: None,
+            min_shard_age: DEFAULT_MIN_SHARD_AGE,
+            dry_run: false,
+        }
+    }
+}
+
+impl ShardPruneOptions {
+    /// Creates default shard GC options (`min_shard_age = 5m`, `dry_run = false`).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sets the maximum age for cached shard index files.
+    pub fn with_index_older_than(mut self, duration: Duration) -> Self {
+        self.index_older_than = Some(duration);
+        self
+    }
+
+    /// Sets the minimum age for unreferenced shard files.
+    pub fn with_min_shard_age(mut self, duration: Duration) -> Self {
+        self.min_shard_age = duration;
+        self
+    }
+
+    /// Enables or disables dry-run mode.
+    pub fn with_dry_run(mut self, dry_run: bool) -> Self {
+        self.dry_run = dry_run;
+        self
+    }
+}
+
+/// Summary returned by [`prune_unused_shards`].
+#[derive(Debug, Default, Clone, Eq, PartialEq)]
+pub struct ShardPruneReport {
+    /// Stale `*.shards-cache-v1` index files removed.
+    pub removed_indexes: usize,
+    /// Unreferenced `*.msgpack` shard files removed from `shards-v1/`.
+    pub removed_shards: usize,
+    /// Total bytes freed.
+    pub bytes_freed: u64,
+    /// Shard files retained in `shards-v1/`.
+    pub retained_shards: usize,
+    /// Total bytes remaining in `shards-v1/`.
+    pub remaining_bytes: u64,
+}
+
+/// Removes unreferenced `shards-v1/*.msgpack` files not listed in any active
+/// `*.shards-cache-v1` index under `cache_dir`.
+pub async fn prune_unused_shards(
+    cache_dir: &Path,
+    options: ShardPruneOptions,
+) -> std::io::Result<ShardPruneReport> {
+    let mut report = ShardPruneReport::default();
+    let now = SystemTime::now();
+
+    let mut dir_entries = match tokio_fs::read_dir(cache_dir).await {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(report),
+        Err(err) => return Err(err),
+    };
+
+    let mut referenced_hashes: HashSet<rattler_digest::Sha256Hash> = HashSet::new();
+
+    while let Some(entry) = dir_entries.next_entry().await? {
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        if !name.ends_with(SHARDS_CACHE_SUFFIX) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = tokio_fs::metadata(&path).await else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+
+        let index_expired = options.index_older_than.is_some_and(|max_age| {
+            meta.modified()
+                .ok()
+                .and_then(|modified| now.duration_since(modified).ok())
+                .is_some_and(|age| age >= max_age)
+        });
+
+        if index_expired {
+            let size = meta.len();
+            if !options.dry_run
+                && let Err(err) = tokio_fs::remove_file(&path).await
+            {
+                tracing::warn!(
+                    "failed to remove expired shard index '{}': {err}",
+                    path.display()
+                );
+                continue;
+            }
+            report.removed_indexes += 1;
+            report.bytes_freed = report.bytes_freed.saturating_add(size);
+            continue;
+        }
+
+        match index::read_cached_shard_hashes(&path).await {
+            Ok(hashes) => {
+                referenced_hashes.extend(hashes);
+            }
+            Err(err) => {
+                tracing::warn!(
+                    "skipping unreadable shard index '{}' during shard GC: {err}",
+                    path.display()
+                );
+            }
+        }
+    }
+
+    let shards_dir = cache_dir.join(SHARDS_CACHE_DIR);
+    let mut shard_entries = match tokio_fs::read_dir(&shards_dir).await {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(report),
+        Err(err) => return Err(err),
+    };
+
+    while let Some(entry) = shard_entries.next_entry().await? {
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        let Some(stem) = name.strip_suffix(".msgpack") else {
+            continue;
+        };
+        let path = entry.path();
+        let Ok(meta) = tokio_fs::metadata(&path).await else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let size = meta.len();
+
+        let is_referenced = rattler_digest::parse_digest_from_hex::<rattler_digest::Sha256>(stem)
+            .is_some_and(|hash| referenced_hashes.contains(&hash));
+
+        if is_referenced {
+            report.retained_shards += 1;
+            report.remaining_bytes = report.remaining_bytes.saturating_add(size);
+            continue;
+        }
+
+        let old_enough = options.min_shard_age.is_zero()
+            || meta
+                .modified()
+                .ok()
+                .and_then(|modified| now.duration_since(modified).ok())
+                .is_some_and(|age| age >= options.min_shard_age);
+
+        if !old_enough {
+            report.retained_shards += 1;
+            report.remaining_bytes = report.remaining_bytes.saturating_add(size);
+            continue;
+        }
+
+        if !options.dry_run
+            && let Err(err) = tokio_fs::remove_file(&path).await
+        {
+            tracing::warn!(
+                "failed to remove unreferenced shard '{}': {err}",
+                path.display()
+            );
+            report.retained_shards += 1;
+            report.remaining_bytes = report.remaining_bytes.saturating_add(size);
+            continue;
+        }
+
+        report.removed_shards += 1;
+        report.bytes_freed = report.bytes_freed.saturating_add(size);
+    }
+
+    Ok(report)
+}
 
 /// How a [`ShardedSubdir`] may use its on-disk shard cache.
 #[derive(Debug, Clone, Copy)]
