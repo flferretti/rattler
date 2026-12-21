@@ -20,6 +20,7 @@ use fs_err::tokio as tokio_fs;
 use futures::TryFutureExt;
 use itertools::Itertools;
 use parking_lot::Mutex;
+pub use prune::{PruneOptions, PruneReport};
 use rattler_conda_types::{
     MatchSpec, PackageRecord, RepoDataRecord,
     package::{CondaArchiveIdentifier, DistArchiveType},
@@ -42,6 +43,7 @@ mod cache_key;
 mod cache_lock;
 #[cfg(feature = "rattler_config")]
 mod config;
+mod prune;
 mod reporter;
 
 #[derive(Clone)]
@@ -522,6 +524,7 @@ impl PackageCacheLayer {
             None,
             None,
             self.validation_mode,
+            self.writable != Some(false),
         )
         .await
         {
@@ -569,6 +572,7 @@ impl PackageCacheLayer {
             (self.writable != Some(false)).then_some(fetch),
             reporter,
             self.validation_mode,
+            self.writable != Some(false),
         )
         .await
         {
@@ -1347,6 +1351,7 @@ async fn validate_package_common<F, Fut, E>(
     fetch: Option<F>,
     reporter: Option<Arc<dyn CacheReporter>>,
     validation_mode: ValidationMode,
+    touch_on_hit: bool,
 ) -> Result<CacheMetadata, PackageCacheLayerError>
 where
     F: FnOnce(PathBuf) -> Fut + Send,
@@ -1386,6 +1391,9 @@ where
 
         // If we know the revision is already valid we can return immediately.
         if metadata.is_some() && known_valid_revision == Some(cache_revision) {
+            if touch_on_hit {
+                prune::touch_last_used(&lock_file_path);
+            }
             if let Some((reporter, index)) = reporter {
                 reporter.on_validate_complete(index);
             }
@@ -1411,6 +1419,9 @@ where
         match validation_result {
             Ok(Ok((index_json, paths_json))) => {
                 tracing::debug!("validation succeeded");
+                if touch_on_hit && metadata.is_some() {
+                    prune::touch_last_used(&lock_file_path);
+                }
                 return Ok(CacheMetadata {
                     revision: cache_revision,
                     sha256: locked_sha256,
