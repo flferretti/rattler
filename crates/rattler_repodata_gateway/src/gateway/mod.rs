@@ -49,6 +49,8 @@ use rattler_networking::LazyClient;
 pub use repo_data::{RemovedPackages, RepoData};
 use run_exports_extractor::{RunExportExtractor, SubdirRunExportsCache};
 pub use run_exports_extractor::{RunExportExtractorError, RunExportsReporter};
+#[cfg(not(target_arch = "wasm32"))]
+pub use sharded_subdir::{ShardPruneOptions, ShardPruneReport, prune_unused_shards};
 pub use source::{MultiSource, MultiSourceError, RepoDataSource, Source};
 use subdir::SubdirState;
 use tracing::{Level, instrument};
@@ -443,6 +445,16 @@ impl Gateway {
         let _ = mode;
 
         Ok(())
+    }
+
+    /// Garbage-collects unreferenced sharded repodata files in this gateway's
+    /// on-disk cache directory (`<cache>/shards-v1/`).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub async fn prune_unused_shards(
+        &self,
+        options: ShardPruneOptions,
+    ) -> Result<ShardPruneReport, std::io::Error> {
+        sharded_subdir::prune_unused_shards(&self.inner.cache, options).await
     }
 }
 
